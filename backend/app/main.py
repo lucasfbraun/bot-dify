@@ -5,9 +5,10 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -726,6 +727,32 @@ def _sse(obj: dict) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
+_CHAT_KEEPALIVE_S = 15
+
+
+async def _chat_com_keepalive(eventos):
+    """Mantém o proxy ativo enquanto aguarda o próximo evento, inclusive antes da primeira resposta."""
+    async with aclosing(eventos):
+        yield ": ping\n\n"
+        while True:
+            leitura = asyncio.create_task(anext(eventos))
+            try:
+                while True:
+                    concluidas, _ = await asyncio.wait({leitura}, timeout=_CHAT_KEEPALIVE_S)
+                    if concluidas:
+                        break
+                    yield ": ping\n\n"
+                evento = leitura.result()
+            except StopAsyncIteration:
+                return
+            except BaseException:
+                leitura.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(leitura, return_exceptions=True)
+                raise
+            yield evento
+
+
 @app.post("/api/agentes/{aid}/chat")
 async def chat(dados: ChatIn, ag: dict = Depends(agente_permitido), user: dict = Depends(usuario_atual)):
     username = user["username"]
@@ -745,37 +772,52 @@ async def chat(dados: ChatIn, ag: dict = Depends(agente_permitido), user: dict =
         ultimo_status = None
         uso = {"conversa": conversa, "erro": "", "fim": False}  # vai para o registro de uso no final
         try:
-            async for ev in dify.stream_chat(chave, username, dados.pergunta.strip(), conversa, arquivos):
-                tipo = ev.get("event")
-                if not enviado_inicio and ev.get("conversation_id"):
-                    enviado_inicio = True
-                    uso["conversa"] = ev.get("conversation_id")
-                    yield _sse({"t": "inicio", "conversation_id": ev.get("conversation_id"),
-                                "message_id": ev.get("message_id"), "task_id": ev.get("task_id")})
-                if tipo in ("message", "agent_message"):
-                    if ev.get("answer"):
-                        yield _sse({"t": "texto", "v": ev["answer"]})
-                elif tipo == "message_replace":
-                    yield _sse({"t": "substituir", "v": ev.get("answer", "")})
-                elif tipo in ("agent_thought", "agent_log", "node_started"):
-                    st = _status_de(ev)
-                    if st and st != ultimo_status:
-                        ultimo_status = st
-                        yield _sse({"t": "status", "v": st})
-                elif tipo == "message_end":
-                    uso["fim"] = True
-                    yield _sse({"t": "fim", "conversation_id": ev.get("conversation_id"),
-                                "message_id": ev.get("message_id") or ev.get("id"),
-                                "fontes": _fontes(ev.get("metadata"))})
-                elif tipo == "error":
-                    uso["erro"] = ev.get("message") or "Erro no agente."
-                    yield _sse({"t": "erro", "v": uso["erro"]})
-                elif tipo == "ping":
-                    yield ": ping\n\n"
+            stream = dify.stream_chat(chave, username, dados.pergunta.strip(), conversa, arquivos)
+            async with aclosing(stream):
+                async for ev in stream:
+                    tipo = ev.get("event")
+                    if not enviado_inicio and ev.get("conversation_id"):
+                        enviado_inicio = True
+                        uso["conversa"] = ev.get("conversation_id")
+                        yield _sse({"t": "inicio", "conversation_id": ev.get("conversation_id"),
+                                    "message_id": ev.get("message_id"), "task_id": ev.get("task_id")})
+                    if tipo in ("message", "agent_message"):
+                        if ev.get("answer"):
+                            yield _sse({"t": "texto", "v": ev["answer"]})
+                    elif tipo == "message_replace":
+                        yield _sse({"t": "substituir", "v": ev.get("answer", "")})
+                    elif tipo in ("agent_thought", "agent_log", "node_started"):
+                        st = _status_de(ev)
+                        if st and st != ultimo_status:
+                            ultimo_status = st
+                            yield _sse({"t": "status", "v": st})
+                    elif tipo == "message_end":
+                        uso["fim"] = True
+                        yield _sse({"t": "fim", "conversation_id": ev.get("conversation_id"),
+                                    "message_id": ev.get("message_id") or ev.get("id"),
+                                    "fontes": _fontes(ev.get("metadata"))})
+                    elif tipo == "error" and not uso["fim"]:
+                        uso["erro"] = ev.get("message") or "Erro no agente."
+                        yield _sse({"t": "erro", "v": uso["erro"]})
+                        return
+                    elif tipo == "ping":
+                        yield ": ping\n\n"
+            if not uso["fim"]:
+                uso["erro"] = "Dify encerrou o stream sem message_end"
+                log.warning("Chat do agente %s: %s", ag["id"], uso["erro"])
+                yield _sse({"t": "erro", "v": "O agente encerrou a conexão antes de concluir a resposta."})
         except dify.DifyErro as e:
             log.warning("Dify %s: %s", e.status, e.mensagem)
             uso["erro"] = e.mensagem
             yield _sse({"t": "erro", "v": f"O agente não respondeu ({e.mensagem})."})
+        except httpx.RequestError as e:
+            if uso["fim"]:
+                return  # a resposta já foi entregue; o Dify pode enviar eventos adicionais depois dela
+            uso["erro"] = type(e).__name__
+            log.warning("Chat do agente %s: falha na conexão com o Dify (%s)", ag["id"], uso["erro"])
+            mensagem = ("O agente demorou demais para responder." if isinstance(e, httpx.TimeoutException)
+                        else "A conexão com o agente foi interrompida.")
+            yield _sse({"t": "erro", "v": mensagem})
         except Exception as e:  # noqa: BLE001
             log.exception("falha no streaming")
             uso["erro"] = type(e).__name__
@@ -788,8 +830,8 @@ async def chat(dados: ChatIn, ag: dict = Depends(agente_permitido), user: dict =
             except Exception:  # noqa: BLE001 - registro nunca derruba o chat
                 log.exception("falha ao registrar uso")
 
-    return StreamingResponse(gerar(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(_chat_com_keepalive(gerar()), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 
 # ------------------------------------------------------------------ administração: usuários

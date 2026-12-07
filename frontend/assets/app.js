@@ -48,6 +48,7 @@ const estado = {
   gerando: false,
   taskId: null,
   abort: null,
+  parando: null,
   usuarios: [],
   adminAgentes: [],     // todos os agentes (tela de administração)
 };
@@ -1414,6 +1415,7 @@ async function pararGeracao(silencioso = false) {
   const task = estado.taskId;
   const ctrl = estado.abort;
   const aid = estado.geracaoAgente;
+  estado.parando = ctrl;
   if (silencioso) ctrl?.abort();  // troca de conversa/agente: corta já e avisa o Dify em segundo plano
   if (task && aid) {
     const pedido = api(rota(`/chat/${encodeURIComponent(task)}/parar`, aid), { metodo: 'POST' }).catch(() => { /* segue */ });
@@ -1465,19 +1467,17 @@ async function enviarPergunta() {
   let fontes = [];
   let terminou = false;
   let erro = null;
-  let agendado = false;
+  let quadro = null;
+  let leitor = null;
   let ultimoStatus = 'Pensando…';
 
   const desenhar = () => {
-    agendado = false;
+    quadro = null;
     renderMarkdown(bot.md, texto, true);
     rolarFim();
   };
   const agendar = () => {
-    if (!agendado) {
-      agendado = true;
-      requestAnimationFrame(desenhar);
-    }
+    if (quadro === null) quadro = requestAnimationFrame(desenhar);
   };
   const setStatus = (v) => {
     if (v === ultimoStatus) return;
@@ -1487,12 +1487,21 @@ async function enviarPergunta() {
 
   try {
     const r = await api(rota('/chat', agente.id), { metodo: 'POST', corpo: { pergunta, conversation_id: conversaEnviada, arquivos: enviados.map((a) => a.id) }, sinal: ctrl.signal });
-    const leitor = r.body.getReader();
+    const tipo = r.headers.get('Content-Type')?.split(';')[0].trim();
+    if (!r.body || tipo !== 'text/event-stream') {
+      throw new ErroApi(r.status, 'O servidor não enviou uma resposta de chat válida.');
+    }
+    leitor = r.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
-    for (;;) {
+    while (!erro) {
       const { value, done } = await leitor.read();
-      if (done) break;
+      if (done) {
+        if (!terminou && estado.parando !== ctrl) {
+          erro = 'A conexão com o aplicativo terminou antes de a resposta ficar pronta.';
+        }
+        break;
+      }
       buf += dec.decode(value, { stream: true });
       let i;
       while ((i = buf.indexOf('\n\n')) >= 0) {
@@ -1530,7 +1539,7 @@ async function enviarPergunta() {
               fontes = ev.fontes || [];
               break;
             case 'erro':
-              erro = ev.v;
+              if (!terminou && estado.parando !== ctrl) erro = ev.v;
               break;
             default:
               break;
@@ -1539,8 +1548,13 @@ async function enviarPergunta() {
       }
     }
   } catch (e) {
-    if (e.name !== 'AbortError') erro = e.status === 401 ? null : e.message;
+    if (!terminou && !erro && estado.parando !== ctrl && !ctrl.signal.aborted && e.name !== 'AbortError' && e.status !== 401) {
+      erro = e instanceof ErroApi ? e.message : 'A conexão com o aplicativo foi interrompida durante a resposta.';
+    }
     if (e.status === 403 && mesmaTela()) acessoAoAgentePerdido(e.message);
+  } finally {
+    leitor?.cancel().catch(() => { /* a conexão já pode ter sido encerrada */ });
+    if (quadro !== null) cancelAnimationFrame(quadro);
   }
 
   status.remove();
@@ -1557,6 +1571,7 @@ async function enviarPergunta() {
     if (b) alternarLeitura(b, agente.id, conversaId, messageId, true);
   }
   // se outra resposta já começou (troca rápida de conversa), não mexe no estado dela
+  if (estado.parando === ctrl) estado.parando = null;
   if (estado.abort === ctrl) {
     estado.taskId = null;
     estado.abort = null;
